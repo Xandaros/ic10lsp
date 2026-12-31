@@ -31,20 +31,24 @@ use tower_lsp::{
         HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams, InlayHint,
         InlayHintKind, InlayHintLabel, InlayHintParams, LanguageString, Location, MarkedString,
         MessageType, NumberOrString, OneOf, ParameterInformation, ParameterLabel,
-        Position as LspPosition, PositionEncodingKind, Range as LspRange, SemanticToken,
-        SemanticTokenType, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
-        SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
-        SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo, SignatureHelp,
-        SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation,
-        SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
-        WorkDoneProgressOptions, WorkspaceEdit,
+        PositionEncodingKind, Range as LspRange, SemanticToken, SemanticTokenType, SemanticTokens,
+        SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensOptions,
+        SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities,
+        ServerCapabilities, ServerInfo, SignatureHelp, SignatureHelpOptions, SignatureHelpParams,
+        SignatureInformation, SymbolInformation, SymbolKind, TextDocumentSyncCapability,
+        TextDocumentSyncKind, TextEdit, Url, WorkDoneProgressOptions, WorkspaceEdit,
     },
     Client, LanguageServer, LspService, Server,
 };
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator as _, Tree};
+use tree_sitter::{Node, Parser, Point, Query, QueryCursor, StreamingIterator as _, Tree};
 
 mod cli;
 mod instructions;
+mod source;
+#[cfg(test)]
+mod tests;
+
+use source::Source;
 
 // Diagnostic codes for lints that offer a code action. `code_action` matches
 // on these to decide which quick fix to build; keep them in sync with the
@@ -72,7 +76,7 @@ const SEMANTIC_SYMBOL_LEGEND: &'static [SemanticTokenType] = &[
 /// tree bail out with an LSP error in that case.
 struct DocumentData {
     url: Url,
-    content: String,
+    content: Source,
     tree: Option<Tree>,
     parser: Parser,
 }
@@ -82,12 +86,12 @@ struct DocumentData {
 /// point back at it.
 #[derive(Debug)]
 struct DefinitionData<T> {
-    range: Range,
+    range: LspRange,
     value: T,
 }
 
 impl<T> DefinitionData<T> {
-    fn new(range: Range, value: T) -> Self {
+    fn new(range: LspRange, value: T) -> Self {
         DefinitionData { range, value }
     }
 }
@@ -182,15 +186,15 @@ struct TypeData {
 impl TypeData {
     /// The declaration range for `name`, checked across all three symbol
     /// kinds.
-    fn get_range(&self, name: &str) -> Option<Range> {
+    fn get_range(&self, name: &str) -> Option<LspRange> {
         if let Some(definition_data) = self.defines.get(name) {
-            return Some(definition_data.range.clone());
+            return Some(definition_data.range);
         }
         if let Some(definition_data) = self.aliases.get(name) {
-            return Some(definition_data.range.clone());
+            return Some(definition_data.range);
         }
         if let Some(definition_data) = self.labels.get(name) {
-            return Some(definition_data.range.clone());
+            return Some(definition_data.range);
         }
         None
     }
@@ -231,31 +235,23 @@ struct Backend {
     client: Client,
     files: Arc<RwLock<HashMap<Url, FileData>>>,
     config: Arc<RwLock<Configuration>>,
+    position_encoding: RwLock<PositionEncodingKind>,
 }
 
 #[async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
-        let mut utf8_supported = false;
-        if let Some(encodings) = params
+        let encodings = params
             .capabilities
             .general
-            .and_then(|x| x.position_encodings)
-        {
-            for encoding in encodings {
-                if encoding == PositionEncodingKind::UTF8 {
-                    utf8_supported = true;
-                }
-            }
-            if !utf8_supported {
-                self.client
-                    .show_message(
-                        MessageType::WARNING,
-                        "Client does not support UTF-8. Non-ASCII characters will cause problems.",
-                    )
-                    .await;
-            }
-        }
+            .and_then(|g| g.position_encodings)
+            .unwrap_or_default();
+        let encoding = if encodings.contains(&PositionEncodingKind::UTF8) {
+            PositionEncodingKind::UTF8
+        } else {
+            PositionEncodingKind::UTF16
+        };
+        *self.position_encoding.write().await = encoding.clone();
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
                 text_document_sync: Some(TextDocumentSyncCapability::Kind(
@@ -276,7 +272,7 @@ impl LanguageServer for Backend {
                     retrigger_characters: None,
                     work_done_progress_options: WorkDoneProgressOptions::default(),
                 }),
-                position_encoding: utf8_supported.then_some(PositionEncodingKind::UTF8),
+                position_encoding: Some(encoding),
                 document_symbol_provider: Some(OneOf::Left(true)),
                 completion_provider: Some(CompletionOptions {
                     resolve_provider: Some(false),
@@ -401,19 +397,14 @@ impl LanguageServer for Backend {
         };
 
         let mut cursor = QueryCursor::new();
+        cursor.set_point_range(
+            document.content.point(params.range.start)..document.content.point(params.range.end),
+        );
         let query = Query::new(&tree_sitter_ic10::language(), "(number)@x").unwrap();
 
         let mut captures = cursor.captures(&query, tree.root_node(), document.content.as_bytes());
         while let Some((capture, _)) = captures.next() {
             let node = capture.captures[0].node;
-
-            let range = Range::from(node.range());
-            if !range.contains(node.range().start_point.into())
-                || !range.contains(node.range().end_point.into())
-            {
-                continue;
-            }
-
             let text = node.utf8_text(document.content.as_bytes()).unwrap();
             if let Some(item_name) = instructions::HASH_NAME_LOOKUP.get(text) {
                 let Some(line_node) = node.find_parent("line") else {
@@ -423,17 +414,17 @@ impl LanguageServer for Backend {
                 let endpos = if let Some(newline) =
                     line_node.query("(newline)@x", document.content.as_bytes())
                 {
-                    Position::from(newline.range().start_point)
+                    document.content.position(newline.range().start_point)
                 } else if let Some(instruction) =
                     line_node.query("(instruction)@x", document.content.as_bytes())
                 {
-                    Position::from(instruction.range().end_point)
+                    document.content.position(instruction.range().end_point)
                 } else {
-                    Position::from(node.range().end_point)
+                    document.content.position(node.range().end_point)
                 };
 
                 ret.push(InlayHint {
-                    position: endpos.into(),
+                    position: endpos,
                     label: InlayHintLabel::String(item_name.to_string()),
                     kind: Some(InlayHintKind::TYPE),
                     text_edits: None,
@@ -495,13 +486,14 @@ impl LanguageServer for Backend {
         while let Some((capture, _)) = captures.next() {
             let node = capture.captures[0].node;
             let idx = capture.captures[0].index;
-            let start = node.range().start_point;
+            let range = document.content.range(node.range());
+            let start = range.start;
 
-            let delta_line = start.row as u32 - previous_line;
+            let delta_line = start.line - previous_line;
             let delta_start = if delta_line == 0 {
-                start.column as u32 - previous_col
+                start.character - previous_col
             } else {
-                start.column as u32
+                start.character
             };
 
             let tokentype = {
@@ -527,7 +519,7 @@ impl LanguageServer for Backend {
             ret.push(SemanticToken {
                 delta_line,
                 delta_start,
-                length: node.range().end_point.column as u32 - start.column as u32,
+                length: range.end.character - start.character,
                 token_type: SEMANTIC_SYMBOL_LEGEND
                     .iter()
                     .position(|x| *x == tokentype)
@@ -535,8 +527,8 @@ impl LanguageServer for Backend {
                 token_modifiers_bitset: 0,
             });
 
-            previous_line = start.row as u32;
-            previous_col = start.column as u32;
+            previous_line = start.line;
+            previous_col = start.character;
         }
         Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
@@ -613,7 +605,7 @@ impl LanguageServer for Backend {
                 kind,
                 tags: None,
                 deprecated: Some(matched.pattern_index == 2),
-                location: Location::new(uri.clone(), Range::from(name_node.range()).into()),
+                location: Location::new(uri.clone(), document.content.range(name_node.range())),
                 container_name: None,
             });
         }
@@ -728,14 +720,6 @@ impl LanguageServer for Backend {
         let mut ret = Vec::new();
 
         let uri = params.text_document_position.text_document.uri;
-        let position = {
-            let pos = params.text_document_position.position;
-            Position::from(tower_lsp::lsp_types::Position::new(
-                pos.line,
-                pos.character.saturating_sub(1),
-            ))
-        };
-
         let files = self.files.read().await;
         let Some(file_data) = files.get(&uri) else {
             return Err(tower_lsp::jsonrpc::Error::invalid_request());
@@ -747,26 +731,31 @@ impl LanguageServer for Backend {
             return Err(tower_lsp::jsonrpc::Error::internal_error());
         };
 
-        let Some(node) = self.node_at_position(position, tree) else {
+        let cursor = document
+            .content
+            .point(params.text_document_position.position);
+        // Look up the preceding byte but cut prefixes at the cursor, which is
+        // always on a character boundary.
+        let position = Point::new(cursor.row, cursor.column.saturating_sub(1));
+        let Some(node) = tree
+            .root_node()
+            .named_descendant_for_point_range(position, position)
+        else {
             return Ok(None);
         };
 
-        if let Some(node) = node.find_parent("operation") {
+        let prefix = |node: Node| {
             let text = node.utf8_text(document.content.as_bytes()).unwrap();
-            let cursor_pos = position.0.character as usize - node.start_position().column;
-            let prefix = &text[..cursor_pos + 1];
-
-            instruction_completions(prefix, &mut ret);
-        } else if let Some(node) = node.find_parent("invalid_instruction") {
-            let text = node.utf8_text(document.content.as_bytes()).unwrap();
-            let cursor_pos = position.0.character as usize - node.start_position().column;
-            let prefix = &text[..cursor_pos + 1];
-
-            instruction_completions(prefix, &mut ret);
+            let len = cursor.column.saturating_sub(node.start_position().column);
+            &text[..len.min(text.len())]
+        };
+        if let Some(node) = node
+            .find_parent("operation")
+            .or_else(|| node.find_parent("invalid_instruction"))
+        {
+            instruction_completions(prefix(node), &mut ret);
         } else if let Some(line_node) = node.find_parent("line") {
-            let text = line_node.utf8_text(document.content.as_bytes()).unwrap();
-            let cursor_pos = position.0.character as usize - line_node.start_position().column;
-            let global_prefix = &text[..cursor_pos as usize + 1];
+            let global_prefix = prefix(line_node);
 
             if global_prefix.chars().all(char::is_whitespace) {
                 instruction_completions("", &mut ret);
@@ -791,21 +780,9 @@ impl LanguageServer for Backend {
                     .unwrap();
 
                 let (current_param, operand_node) =
-                    get_current_parameter(instruction_node, position.0.character as usize);
+                    get_current_parameter(instruction_node, position.column);
 
-                let operand_text = operand_node
-                    .map(|node| node.utf8_text(document.content.as_bytes()).unwrap())
-                    .unwrap_or("");
-
-                let prefix = {
-                    if let Some(operand_node) = operand_node {
-                        let cursor_pos = (position.0.character as usize)
-                            .saturating_sub(operand_node.start_position().column);
-                        &operand_text[..(cursor_pos + 1).min(operand_text.len())]
-                    } else {
-                        ""
-                    }
-                };
+                let prefix = operand_node.map(prefix).unwrap_or("");
 
                 let Some(signature) = instructions::INSTRUCTIONS.get(text) else {
                     return Ok(None);
@@ -832,9 +809,10 @@ impl LanguageServer for Backend {
                                 text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                                     range: {
                                         let mut edit_range =
-                                            Range::from(preproc_string_node.range());
-                                        edit_range.0.end.character -= 1;
-                                        edit_range.into()
+                                            document.content.range(preproc_string_node.range());
+                                        edit_range.end.character =
+                                            edit_range.end.character.saturating_sub(1);
+                                        edit_range
                                     },
                                     new_text: hash_name.to_string(),
                                 })),
@@ -908,8 +886,6 @@ impl LanguageServer for Backend {
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
         let uri = params.text_document_position_params.text_document.uri;
-        let position = Position::from(params.text_document_position_params.position);
-
         let files = self.files.read().await;
         let Some(file_data) = files.get(&uri) else {
             return Err(tower_lsp::jsonrpc::Error::invalid_request());
@@ -921,7 +897,13 @@ impl LanguageServer for Backend {
             return Err(tower_lsp::jsonrpc::Error::internal_error());
         };
 
-        let Some(node) = self.node_at_position(position, tree) else {
+        let position = document
+            .content
+            .point(params.text_document_position_params.position);
+        let Some(node) = tree
+            .root_node()
+            .named_descendant_for_point_range(position, position)
+        else {
             return Ok(None);
         };
 
@@ -943,10 +925,8 @@ impl LanguageServer for Backend {
             .utf8_text(document.content.as_bytes())
             .unwrap();
 
-        let (current_param, _) = get_current_parameter(
-            instruction_node,
-            position.0.character.saturating_sub(1) as usize,
-        );
+        let (current_param, _) =
+            get_current_parameter(instruction_node, position.column.saturating_sub(1));
 
         let Some(signature) = instructions::INSTRUCTIONS.get(text) else {
             return Ok(None);
@@ -1007,7 +987,12 @@ impl LanguageServer for Backend {
             return Err(tower_lsp::jsonrpc::Error::invalid_request());
         };
 
-        let Some(node) = self.node_at_range(params.range.into(), tree) else {
+        let start = document.content.point(params.range.start);
+        let end = document.content.point(params.range.end);
+        let Some(node) = tree
+            .root_node()
+            .named_descendant_for_point_range(start, end)
+        else {
             return Ok(None);
         };
 
@@ -1067,7 +1052,7 @@ impl LanguageServer for Backend {
 
                         if let Some(replacement) = REPLACEMENTS.get(text) {
                             let edit = TextEdit::new(
-                                Range::from(node.range()).into(),
+                                document.content.range(node.range()),
                                 replacement.to_string(),
                             );
 
@@ -1108,16 +1093,21 @@ impl LanguageServer for Backend {
         let document = &file_data.document_data;
         let type_data = &file_data.type_data;
 
-        let position = params.text_document_position_params.position;
+        let position = document
+            .content
+            .point(params.text_document_position_params.position);
 
         if let Some(tree) = document.tree.as_ref() {
-            if let Some(node) = self.node_at_position(position.into(), tree) {
+            if let Some(node) = tree
+                .root_node()
+                .named_descendant_for_point_range(position, position)
+            {
                 if node.kind() == "identifier" {
                     let name = node.utf8_text(document.content.as_bytes()).unwrap();
                     if let Some(range) = type_data.get_range(name) {
                         return Ok(Some(GotoDefinitionResponse::Scalar(Location::new(
                             document.url.clone(),
-                            range.0,
+                            range,
                         ))));
                     }
                 }
@@ -1135,15 +1125,17 @@ impl LanguageServer for Backend {
         let document = &file_data.document_data;
         let type_data = &file_data.type_data;
 
-        let position = params.text_document_position_params.position;
+        let position = document
+            .content
+            .point(params.text_document_position_params.position);
 
         let Some(tree) = document.tree.as_ref() else {
             return Ok(None);
         };
         let root = tree.root_node();
         let Some(node) = root.named_descendant_for_point_range(
-            tree_sitter::Point::new(position.line as usize, position.character as usize),
-            tree_sitter::Point::new(position.line as usize, position.character as usize + 1),
+            position,
+            Point::new(position.row, position.column + 1),
         ) else {
             return Ok(None);
         };
@@ -1159,7 +1151,7 @@ impl LanguageServer for Backend {
                                 value: format!("define {} {}", name, definition_data.value),
                             },
                         )]),
-                        range: Some(Range::from(node.range()).into()),
+                        range: Some(document.content.range(node.range())),
                     }));
                 }
                 if let Some(definition_data) = type_data.aliases.get(name) {
@@ -1170,7 +1162,7 @@ impl LanguageServer for Backend {
                                 value: format!("alias {} {}", name, definition_data.value),
                             },
                         )]),
-                        range: Some(Range::from(node.range()).into()),
+                        range: Some(document.content.range(node.range())),
                     }));
                 }
                 if let Some(definition_data) = type_data.labels.get(name) {
@@ -1179,7 +1171,7 @@ impl LanguageServer for Backend {
                             "Label on line {}",
                             definition_data.value + 1
                         ))),
-                        range: Some(Range::from(node.range()).into()),
+                        range: Some(document.content.range(node.range())),
                     }));
                 }
             }
@@ -1200,7 +1192,7 @@ impl LanguageServer for Backend {
                         }
                         v
                     }),
-                    range: Some(Range::from(node.range()).into()),
+                    range: Some(document.content.range(node.range())),
                 }));
             }
             "logictype" => {
@@ -1216,8 +1208,7 @@ impl LanguageServer for Backend {
                     .utf8_text(document.content.as_bytes())
                     .unwrap();
 
-                let (current_param, _) =
-                    get_current_parameter(instruction_node, position.character as usize);
+                let (current_param, _) = get_current_parameter(instruction_node, position.column);
 
                 let candidates = instructions::logictype_candidates(name);
 
@@ -1253,7 +1244,7 @@ impl LanguageServer for Backend {
 
                 return Ok(Some(Hover {
                     contents: HoverContents::Array(strings),
-                    range: Some(Range::from(node.range()).into()),
+                    range: Some(document.content.range(node.range())),
                 }));
             }
             _ => {}
@@ -1263,22 +1254,13 @@ impl LanguageServer for Backend {
 }
 
 impl Backend {
-    /// The narrowest named node at `position`, or `None` if it falls
-    /// outside the tree (e.g. an empty document).
-    fn node_at_position<'a>(&'a self, position: Position, tree: &'a Tree) -> Option<Node<'a>> {
-        self.node_at_range(
-            tower_lsp::lsp_types::Range::new(position.into(), position.into()).into(),
-            tree,
-        )
-    }
-
-    fn node_at_range<'a>(&'a self, range: Range, tree: &'a Tree) -> Option<Node<'a>> {
-        let root = tree.root_node();
-        let start = Position::from(range.0.start);
-        let end = Position::from(range.0.end);
-        let node = root.named_descendant_for_point_range(start.into(), end.into());
-
-        node
+    fn new(client: Client) -> Self {
+        Self {
+            client,
+            files: Arc::new(RwLock::new(HashMap::new())),
+            config: Arc::new(RwLock::new(Configuration::default())),
+            position_encoding: RwLock::new(PositionEncodingKind::UTF16),
+        }
     }
 
     /// Replaces a file's content with `text` and reparses it. The server
@@ -1286,11 +1268,11 @@ impl Backend {
     /// `initialize`), so this always applies to the whole file, not a
     /// range.
     async fn update_content(&self, uri: Url, mut text: String) {
-        let mut files = self.files.write().await;
-
         if !text.ends_with("\n") {
             text.push('\n');
         }
+        let text = Source::new(text, &*self.position_encoding.read().await);
+        let mut files = self.files.write().await;
         match files.entry(uri) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let mut parser = Parser::new();
@@ -1301,7 +1283,7 @@ impl Backend {
                 entry.insert(FileData {
                     document_data: DocumentData {
                         url: key,
-                        tree: parser.parse(&text, None),
+                        tree: parser.parse(text.as_bytes(), None),
                         content: text,
                         parser,
                     },
@@ -1310,7 +1292,7 @@ impl Backend {
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let entry = entry.get_mut();
-                entry.document_data.tree = entry.document_data.parser.parse(&text, None); // TODO
+                entry.document_data.tree = entry.document_data.parser.parse(text.as_bytes(), None); // TODO
                 entry.document_data.content = text;
             }
         }
@@ -1358,27 +1340,20 @@ impl Backend {
                     if let Some(name_node) = capture.captures[0].node.child_by_field_name("operand")
                     {
                         let name = name_node.utf8_text(document.content.as_bytes()).unwrap();
-                        let previous_range = {
-                            if let Some(previous) = type_data.defines.get(name) {
-                                Some(previous.range.clone())
-                            } else if let Some(previous) = type_data.aliases.get(name) {
-                                Some(previous.range.clone())
-                            } else {
-                                None
-                            }
-                        };
+                        let previous_range = type_data
+                            .defines
+                            .get(name)
+                            .map(|previous| previous.range)
+                            .or_else(|| type_data.aliases.get(name).map(|previous| previous.range));
                         if let Some(previous_range) = previous_range {
                             diagnostics.push(Diagnostic::new(
-                                Range::from(name_node.range()).into(),
+                                document.content.range(name_node.range()),
                                 Some(DiagnosticSeverity::ERROR),
                                 None,
                                 None,
                                 "Duplicate definition".to_string(),
                                 Some(vec![DiagnosticRelatedInformation {
-                                    location: Location::new(
-                                        document.url.clone(),
-                                        previous_range.into(),
-                                    ),
+                                    location: Location::new(document.url.clone(), previous_range),
                                     message: "Previously defined here".to_string(),
                                 }]),
                                 None,
@@ -1405,7 +1380,7 @@ impl Backend {
                                     type_data.defines.insert(
                                         name.to_owned(),
                                         DefinitionData::new(
-                                            name_node.range().into(),
+                                            document.content.range(name_node.range()),
                                             value.to_string(),
                                         ),
                                     );
@@ -1420,7 +1395,7 @@ impl Backend {
                                     type_data.aliases.insert(
                                         name.to_owned(),
                                         DefinitionData::new(
-                                            name_node.range().into(),
+                                            document.content.range(name_node.range()),
                                             value.to_owned().into(),
                                         ),
                                     );
@@ -1433,13 +1408,13 @@ impl Backend {
                     let name = name_node.utf8_text(document.content.as_bytes()).unwrap();
                     if let Some(previous) = type_data.get_range(name) {
                         diagnostics.push(Diagnostic::new(
-                            Range::from(name_node.range()).into(),
+                            document.content.range(name_node.range()),
                             Some(DiagnosticSeverity::ERROR),
                             None,
                             None,
                             "Duplicate definition".to_string(),
                             Some(vec![DiagnosticRelatedInformation {
-                                location: Location::new(document.url.clone(), previous.into()),
+                                location: Location::new(document.url.clone(), previous),
                                 message: "Previously defined here".to_string(),
                             }]),
                             None,
@@ -1449,7 +1424,7 @@ impl Backend {
                     type_data.labels.insert(
                         name.to_owned(),
                         DefinitionData {
-                            range: name_node.range().into(),
+                            range: document.content.range(name_node.range()),
                             value: name_node.start_position().row as u8,
                         },
                     );
@@ -1497,7 +1472,7 @@ impl Backend {
                 let Some(signature) = instructions::INSTRUCTIONS.get(operation) else {
                     if operation != "define" && operation != "alias" && operation != "label" {
                         diagnostics.push(Diagnostic::new(
-                            Range::from(operation_node.range()).into(),
+                            document.content.range(operation_node.range()),
                             Some(DiagnosticSeverity::INFORMATION),
                             None,
                             None,
@@ -1575,7 +1550,7 @@ impl Backend {
                                 }
                             } else {
                                 diagnostics.push(Diagnostic::new(
-                                    Range::from(operand.range()).into(),
+                                    document.content.range(operand.range()),
                                     Some(DiagnosticSeverity::ERROR),
                                     None,
                                     None,
@@ -1594,7 +1569,7 @@ impl Backend {
 
                     if !parameter.match_union(&typ) {
                         diagnostics.push(Diagnostic::new(
-                            Range::from(operand.range()).into(),
+                            document.content.range(operand.range()),
                             Some(DiagnosticSeverity::ERROR),
                             None,
                             None,
@@ -1613,8 +1588,10 @@ impl Backend {
 
                     diagnostics.push(Diagnostic::new(
                         tower_lsp::lsp_types::Range::new(
-                            Position::from(first_superfluous_arg.unwrap().start_position()).into(),
-                            Position::from(capture.end_position()).into(),
+                            document
+                                .content
+                                .position(first_superfluous_arg.unwrap().start_position()),
+                            document.content.position(capture.end_position()),
                         ),
                         Some(DiagnosticSeverity::ERROR),
                         None,
@@ -1632,7 +1609,7 @@ impl Backend {
                 }
                 if argument_count != signature.0.len() {
                     diagnostics.push(Diagnostic::new(
-                        Range::from(capture.range()).into(),
+                        document.content.range(capture.range()),
                         Some(DiagnosticSeverity::ERROR),
                         None,
                         None,
@@ -1677,7 +1654,7 @@ impl Backend {
                 cursor.captures(&query, tree.root_node(), document.content.as_bytes());
             while let Some((capture, _)) = captures.next() {
                 diagnostics.push(Diagnostic::new(
-                    Range::from(capture.captures[0].node.range()).into(),
+                    document.content.range(capture.captures[0].node.range()),
                     Some(DiagnosticSeverity::ERROR),
                     None,
                     None,
@@ -1700,7 +1677,7 @@ impl Backend {
                 cursor.captures(&query, tree.root_node(), document.content.as_bytes());
             while let Some((capture, _)) = captures.next() {
                 diagnostics.push(Diagnostic::new(
-                    Range::from(capture.captures[0].node.range()).into(),
+                    document.content.range(capture.captures[0].node.range()),
                     Some(DiagnosticSeverity::ERROR),
                     None,
                     None,
@@ -1726,11 +1703,10 @@ impl Backend {
                 if node.end_position().column > config.max_columns {
                     diagnostics.push(Diagnostic {
                         range: LspRange::new(
-                            LspPosition::new(
-                                node.end_position().row as u32,
-                                config.max_columns as u32,
-                            ),
-                            Position::from(node.end_position()).into(),
+                            document
+                                .content
+                                .position(Point::new(node.end_position().row, config.max_columns)),
+                            document.content.position(node.end_position()),
                         ),
                         severity: Some(DiagnosticSeverity::ERROR),
                         message: format!("Instruction past column {}", config.max_columns),
@@ -1748,11 +1724,11 @@ impl Backend {
                     if node.end_position().column > config.max_columns {
                         diagnostics.push(Diagnostic {
                             range: LspRange::new(
-                                LspPosition::new(
-                                    node.end_position().row as u32,
-                                    config.max_columns as u32,
-                                ),
-                                Position::from(node.end_position()).into(),
+                                document.content.position(Point::new(
+                                    node.end_position().row,
+                                    config.max_columns,
+                                )),
+                                document.content.position(node.end_position()),
                             ),
                             severity: Some(DiagnosticSeverity::WARNING),
                             message: format!("Comment past column {}", config.max_columns),
@@ -1773,7 +1749,7 @@ impl Backend {
             while let Some((capture, _)) = captures.next() {
                 let node = capture.captures[0].node;
                 diagnostics.push(Diagnostic {
-                    range: Range::from(node.range()).into(),
+                    range: document.content.range(node.range()),
                     severity: Some(DiagnosticSeverity::ERROR),
                     message: format!("Instruction past line {}", config.max_lines),
                     ..Default::default()
@@ -1787,7 +1763,7 @@ impl Backend {
                 while let Some((capture, _)) = captures.next() {
                     let node = capture.captures[0].node;
                     diagnostics.push(Diagnostic {
-                        range: Range::from(node.range()).into(),
+                        range: document.content.range(node.range()),
                         severity: Some(DiagnosticSeverity::WARNING),
                         message: format!("Comment past line {}", config.max_lines),
                         ..Default::default()
@@ -1838,7 +1814,7 @@ impl Backend {
 
                 if last_operand.kind() == "number" {
                     diagnostics.push(Diagnostic::new(
-                        Range::from(capture.range()).into(),
+                        document.content.range(capture.range()),
                         Some(DiagnosticSeverity::WARNING),
                         Some(NumberOrString::String(LINT_ABSOLUTE_JUMP.to_string())),
                         None,
@@ -1879,7 +1855,7 @@ impl Backend {
                     .parse::<u8>()
                 else {
                     diagnostics.push(Diagnostic {
-                        range: Range::from(node.range()).into(),
+                        range: document.content.range(node.range()),
                         severity: Some(DiagnosticSeverity::ERROR),
                         message: "Use of non-integer batch mode".to_string(),
                         ..Default::default()
@@ -1889,7 +1865,7 @@ impl Backend {
 
                 let Some(replacement) = instructions::BATCH_MODE_LOOKUP.get(&value) else {
                     diagnostics.push(Diagnostic {
-                        range: Range::from(node.range()).into(),
+                        range: document.content.range(node.range()),
                         severity: Some(DiagnosticSeverity::ERROR),
                         message: "Invalid batch mode".to_string(),
                         ..Default::default()
@@ -1898,7 +1874,7 @@ impl Backend {
                 };
 
                 diagnostics.push(Diagnostic {
-                    range: Range::from(node.range()).into(),
+                    range: document.content.range(node.range()),
                     severity: Some(DiagnosticSeverity::WARNING),
                     code: Some(NumberOrString::String(LINT_NUMBER_BATCH_MODE.to_string())),
                     message: "Use of literal number for batch mode".to_string(),
@@ -1929,7 +1905,7 @@ impl Backend {
                     .parse::<u8>()
                 else {
                     diagnostics.push(Diagnostic {
-                        range: Range::from(node.range()).into(),
+                        range: document.content.range(node.range()),
                         severity: Some(DiagnosticSeverity::ERROR),
                         message: "Use of non-integer reagent mode".to_string(),
                         ..Default::default()
@@ -1939,7 +1915,7 @@ impl Backend {
 
                 let Some(replacement) = instructions::REAGENT_MODE_LOOKUP.get(&value) else {
                     diagnostics.push(Diagnostic {
-                        range: Range::from(node.range()).into(),
+                        range: document.content.range(node.range()),
                         severity: Some(DiagnosticSeverity::ERROR),
                         message: "Invalid reagent mode".to_string(),
                         ..Default::default()
@@ -1948,7 +1924,7 @@ impl Backend {
                 };
 
                 diagnostics.push(Diagnostic {
-                    range: Range::from(node.range()).into(),
+                    range: document.content.range(node.range()),
                     severity: Some(DiagnosticSeverity::WARNING),
                     code: Some(NumberOrString::String(LINT_NUMBER_REAGENT_MODE.to_string())),
                     message: "Use of literal number for reagent mode".to_string(),
@@ -2032,11 +2008,7 @@ async fn main() {
         .set_language(&tree_sitter_ic10::language())
         .expect("Failed to set language");
 
-    let (service, socket) = LspService::new(|client| Backend {
-        client,
-        files: Arc::new(RwLock::new(HashMap::new())),
-        config: Arc::new(RwLock::new(Configuration::default())),
-    });
+    let (service, socket) = LspService::new(Backend::new);
 
     if !cli.listen && cli.host.is_none() {
         // stdin/stdout
@@ -2073,80 +2045,5 @@ async fn main() {
 
         let (input, output) = tokio::io::split(stream);
         Server::new(input, output, socket).serve(service).await;
-    }
-}
-
-/// Wraps `tower_lsp`'s `Position` so `From` conversions to and from
-/// `tree_sitter::Point` can be implemented here (the orphan rule blocks
-/// implementing a foreign trait for two foreign types directly).
-#[derive(Clone, Copy)]
-struct Position(tower_lsp::lsp_types::Position);
-
-/// Wraps `tower_lsp`'s `Range` for the same reason as [`Position`], to
-/// convert to and from `tree_sitter::Range`.
-#[derive(Clone, Debug)]
-struct Range(tower_lsp::lsp_types::Range);
-
-impl Range {
-    /// Whether `position` falls within this range.
-    pub fn contains(&self, position: Position) -> bool {
-        let (start_line, start_char) = (self.0.start.line, self.0.start.character);
-        let (end_line, end_char) = (self.0.end.line, self.0.end.character);
-        let (line, character) = (position.0.line, position.0.character);
-
-        (line > start_line && line < end_line)
-            || (line == start_line && character >= start_char)
-            || (line == end_line && character <= end_char)
-    }
-}
-
-impl From<tree_sitter::Point> for Position {
-    fn from(value: tree_sitter::Point) -> Self {
-        Position(tower_lsp::lsp_types::Position::new(
-            value.row as u32,
-            value.column as u32,
-        ))
-    }
-}
-
-impl From<tower_lsp::lsp_types::Position> for Position {
-    fn from(value: tower_lsp::lsp_types::Position) -> Self {
-        Position(value)
-    }
-}
-
-impl From<Position> for tower_lsp::lsp_types::Position {
-    fn from(value: Position) -> Self {
-        value.0
-    }
-}
-
-impl From<Position> for tree_sitter::Point {
-    fn from(value: Position) -> Self {
-        tree_sitter::Point {
-            row: value.0.line as usize,
-            column: value.0.character as usize,
-        }
-    }
-}
-
-impl From<tree_sitter::Range> for Range {
-    fn from(value: tree_sitter::Range) -> Self {
-        Range(tower_lsp::lsp_types::Range::new(
-            Position::from(value.start_point).into(),
-            Position::from(value.end_point).into(),
-        ))
-    }
-}
-
-impl From<tower_lsp::lsp_types::Range> for Range {
-    fn from(value: tower_lsp::lsp_types::Range) -> Self {
-        Range(value)
-    }
-}
-
-impl From<Range> for tower_lsp::lsp_types::Range {
-    fn from(value: Range) -> Self {
-        value.0
     }
 }
