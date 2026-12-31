@@ -59,6 +59,10 @@ ic10lsp <host> <port>            # connect out to a listening client
 ic10lsp doesn't ship editor-specific plugins; point your editor's LSP client
 at the binary (or the socket, in TCP mode) yourself.
 
+The server uses UTF-8 positions when the client offers them and UTF-16
+positions otherwise, including when the client omits `positionEncodings`.
+No editor configuration is needed for non-ASCII text.
+
 ## Configuration
 
 The language server reads the following configuration options via
